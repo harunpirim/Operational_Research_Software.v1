@@ -4,7 +4,7 @@ Supports both Anthropic Claude and OpenAI models.
 """
 
 import re
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 import pulp
 import os
 import json
@@ -203,11 +203,41 @@ class ModelGenerator:
                 low = None if cat == "Binary" else 0
                 lp_vars[name] = pulp.LpVariable(name, lowBound=low, cat=cat)
 
-        # 3 — objective coefficients (multi-layer)
+        # 3-5 — objective coefficients and constraints
+        data = self.structured_model_data(problem_data)
+        obj_coeffs = data["obj_coeffs"]
+        constraints = data["constraints"]
         var_list = list(lp_vars.values())
-        var_names = list(lp_vars.keys())
-        n = len(var_list)
 
+        # 6 — objective function
+        prob += (
+            pulp.lpSum(c * v for c, v in zip(obj_coeffs, var_list)),
+            "Objective",
+        )
+
+        # 7 — add constraints to model
+        for i, con in enumerate(constraints):
+            self._add_parsed_constraint(prob, con, lp_vars, index=i)
+
+        return prob
+
+    def structured_model_data(self, problem_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Objective coefficients and constraint entries for an LP / IP / MIP
+        model, exactly as ``_build_structured_model`` uses them.
+
+        Returns ``{'var_names', 'obj_coeffs', 'constraints', 'notes'}``;
+        ``notes`` records any padding or truncation of the coefficients.
+        The AI fallback runs only when ``self.api_client`` is set.
+        """
+        var_defs = problem_data.get("decision_variables", [])
+        if not var_defs:
+            raise ValueError("No decision_variables in problem_data")
+        var_names = list(dict.fromkeys(v["name"] for v in var_defs))
+        n = len(var_names)
+        notes: List[str] = []
+
+        # 3 — objective coefficients (multi-layer)
         lp_extracted = self._extract_lp_data(problem_data)
         obj_coeffs = lp_extracted["obj_coeffs"]
 
@@ -269,22 +299,21 @@ class ModelGenerator:
                 f"WARNING: Coefficient count mismatch. "
                 f"{action} to match {n} variables."
             )
+            notes.append(
+                f"{len(obj_coeffs)} objective coefficients for {n} variables: "
+                f"{action.lower()} to {n}."
+            )
             if len(obj_coeffs) < n:
                 obj_coeffs += [0.0] * (n - len(obj_coeffs))
             else:
                 obj_coeffs = obj_coeffs[:n]
 
-        # 6 — objective function
-        prob += (
-            pulp.lpSum(c * v for c, v in zip(obj_coeffs, var_list)),
-            "Objective",
-        )
-
-        # 7 — add constraints to model
-        for i, con in enumerate(constraints):
-            self._add_parsed_constraint(prob, con, lp_vars, index=i)
-
-        return prob
+        return {
+            "var_names": var_names,
+            "obj_coeffs": obj_coeffs,
+            "constraints": constraints,
+            "notes": notes,
+        }
 
     # ------------------------------------------------------------------
     #  Helpers for structured model builders
@@ -568,6 +597,39 @@ class ModelGenerator:
         index: int,
     ) -> None:
         """Inner implementation of constraint parsing (may raise)."""
+        if not lp_vars:
+            self.parse_constraint(constraint, [], index)  # still validates
+            return
+        name, terms, sense, rhs = self.parse_constraint(
+            constraint, list(lp_vars), index
+        )
+        lhs_expr = pulp.lpSum(0)
+        for coef, var_name in terms:
+            lhs_expr += coef * lp_vars[var_name]
+
+        # --- Add to model ------------------------------------------------
+        if sense == "<=":
+            prob += (lhs_expr <= rhs, name)
+        elif sense == ">=":
+            prob += (lhs_expr >= rhs, name)
+        else:
+            prob += (lhs_expr == rhs, name)
+
+    _SENSE_TOKENS = {
+        pulp.constants.LpConstraintLE: "<=",
+        pulp.constants.LpConstraintGE: ">=",
+        pulp.constants.LpConstraintEQ: "=",
+    }
+
+    def parse_constraint(
+        self, constraint: Any, var_names: List[str], index: int = 0
+    ) -> Tuple[str, List[Tuple[float, str]], str, float]:
+        """
+        Read one constraint entry (a dict or a plain string such as
+        ``"3*x + 2*y <= 240"``) into ``(name, [(coef, var), ...], sense, rhs)``
+        with ``sense`` one of ``"<="``, ``">="``, ``"="``.  Raises on entries
+        it cannot read; the model builders skip those with a warning.
+        """
         if isinstance(constraint, str):
             constraint = {"expression": constraint}
 
@@ -578,6 +640,19 @@ class ModelGenerator:
         expr_str = str(self._get_first(constraint, self._EXPR_KEYS, "") or "")
         explicit_rhs = self._get_first(constraint, self._RHS_KEYS)
         raw_sense = str(self._get_first(constraint, self._SENSE_KEYS, "<=") or "<=")
+
+        # A row given as a coefficient list, one entry per variable in order
+        # (built from 'constraint_coefficients' by structured_model_data).
+        row = constraint.get("coefficients")
+        if not expr_str and isinstance(row, list):
+            if var_names and len(row) != len(var_names):
+                raise ValueError(
+                    f"{len(row)} coefficients for {len(var_names)} variables"
+                )
+            terms = [(float(a), v) for a, v in zip(row, var_names) if float(a) != 0.0]
+            rhs = float(explicit_rhs) if explicit_rhs is not None else 0.0
+            sense = self._SENSE_TOKENS[self._resolve_sense(raw_sense)]
+            return name, terms, sense, rhs
 
         if not expr_str:
             raise ValueError("Empty expression")
@@ -609,34 +684,25 @@ class ModelGenerator:
         else:
             rhs = 0.0
 
-        if not lp_vars:
-            return
+        terms: List[Tuple[float, str]] = []
+        if var_names:
+            # --- Parse LHS for coefficient * variable terms --------------
+            var_pattern = "|".join(
+                re.escape(v) for v in sorted(var_names, key=len, reverse=True)
+            )
+            term_re = re.compile(r"([+-]?\s*\d*\.?\d*)\s*\*?\s*(" + var_pattern + r")")
+            for m in term_re.finditer(lhs_str):
+                coef_str = m.group(1).replace(" ", "")
+                var_name = m.group(2)
+                if coef_str in ("", "+"):
+                    coef = 1.0
+                elif coef_str == "-":
+                    coef = -1.0
+                else:
+                    coef = float(coef_str)
+                terms.append((coef, var_name))
 
-        # --- Parse LHS for coefficient * variable terms ------------------
-        var_pattern = "|".join(
-            re.escape(v) for v in sorted(lp_vars, key=len, reverse=True)
-        )
-        term_re = re.compile(r"([+-]?\s*\d*\.?\d*)\s*\*?\s*(" + var_pattern + r")")
-
-        lhs_expr = pulp.lpSum(0)
-        for m in term_re.finditer(lhs_str):
-            coef_str = m.group(1).replace(" ", "")
-            var_name = m.group(2)
-            if coef_str in ("", "+"):
-                coef = 1.0
-            elif coef_str == "-":
-                coef = -1.0
-            else:
-                coef = float(coef_str)
-            lhs_expr += coef * lp_vars[var_name]
-
-        # --- Add to model ------------------------------------------------
-        if sense_const == pulp.constants.LpConstraintLE:
-            prob += (lhs_expr <= rhs, name)
-        elif sense_const == pulp.constants.LpConstraintGE:
-            prob += (lhs_expr >= rhs, name)
-        else:
-            prob += (lhs_expr == rhs, name)
+        return name, terms, self._SENSE_TOKENS[sense_const], rhs
 
     # ------------------------------------------------------------------
     #  LP / Knapsack / Assignment extraction helpers
@@ -1363,51 +1429,13 @@ class ModelGenerator:
                 [v.get("name") for v in problem_data.get("decision_variables", [])],
             )
 
-        extracted = self._extract_transportation_data(problem_data)
-        supply = extracted["supply"]
-        demand = extracted["demand"]
-        raw_costs = extracted["costs"]
-        notes: List[str] = []
-
-        # Validate that we have valid data
-        if not supply or not isinstance(supply, list):
-            raise ValueError(f"Invalid or empty supply data: {supply}")
-        if not demand or not isinstance(demand, list):
-            raise ValueError(f"Invalid or empty demand data: {demand}")
-
+        prepared = self.prepare_transportation_data(problem_data)
+        supply = prepared["supply"]
+        demand = prepared["demand"]
+        costs = prepared["costs"]
+        notes = prepared["notes"]
         num_sources = len(supply)
         num_destinations = len(demand)
-
-        if raw_costs is None:
-            costs = [[1.0] * num_destinations for _ in range(num_sources)]
-            notes.append(
-                "No cost data found — using uniform cost of 1.0 for every route."
-            )
-        else:
-            costs = self._ensure_2d_costs(raw_costs, num_sources, num_destinations)
-
-        # --- Balance check -----------------------------------------------
-        total_supply = sum(supply)
-        total_demand = sum(demand)
-
-        if total_supply > total_demand:
-            slack = total_supply - total_demand
-            demand = list(demand) + [slack]
-            costs = [row + [0] for row in costs]
-            num_destinations += 1
-            notes.append(
-                f"Supply ({total_supply}) > Demand ({total_demand}): "
-                f"added dummy destination (sink) with demand={slack} and zero cost."
-            )
-        elif total_demand > total_supply:
-            slack = total_demand - total_supply
-            supply = list(supply) + [slack]
-            costs = costs + [[0] * num_destinations]
-            num_sources += 1
-            notes.append(
-                f"Demand ({total_demand}) > Supply ({total_supply}): "
-                f"added dummy source with supply={slack} and zero cost."
-            )
 
         # --- Build the PuLP model ----------------------------------------
         prob = pulp.LpProblem("Transportation_Problem", pulp.LpMinimize)
@@ -1442,6 +1470,86 @@ class ModelGenerator:
 
         prob._or_notes = notes
         return prob
+
+    def prepare_transportation_data(
+        self, problem_data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Supply, demand and the cost matrix exactly as the transportation
+        builder uses them: validated, with uniform costs when none are given,
+        and balanced with a dummy destination or source.
+
+        Returns ``{'supply', 'demand', 'costs', 'notes', 'original_supply',
+        'original_demand', 'uniform_costs', 'dummy'}`` where ``dummy`` is
+        ``None`` or ``{'kind': 'destination' | 'source', 'index', 'amount'}``.
+        """
+        extracted = self._extract_transportation_data(problem_data)
+        supply = extracted["supply"]
+        demand = extracted["demand"]
+        raw_costs = extracted["costs"]
+        notes: List[str] = []
+
+        # Validate that we have valid data
+        if not supply or not isinstance(supply, list):
+            raise ValueError(f"Invalid or empty supply data: {supply}")
+        if not demand or not isinstance(demand, list):
+            raise ValueError(f"Invalid or empty demand data: {demand}")
+
+        num_sources = len(supply)
+        num_destinations = len(demand)
+
+        if raw_costs is None:
+            costs = [[1.0] * num_destinations for _ in range(num_sources)]
+            notes.append(
+                "No cost data found — using uniform cost of 1.0 for every route."
+            )
+        else:
+            costs = self._ensure_2d_costs(raw_costs, num_sources, num_destinations)
+
+        original_supply = list(supply)
+        original_demand = list(demand)
+        uniform_costs = raw_costs is None
+        dummy = None
+
+        # --- Balance check -----------------------------------------------
+        total_supply = sum(supply)
+        total_demand = sum(demand)
+
+        if total_supply > total_demand:
+            slack = total_supply - total_demand
+            demand = list(demand) + [slack]
+            costs = [row + [0] for row in costs]
+            num_destinations += 1
+            dummy = {
+                "kind": "destination",
+                "index": num_destinations - 1,
+                "amount": slack,
+            }
+            notes.append(
+                f"Supply ({total_supply}) > Demand ({total_demand}): "
+                f"added dummy destination (sink) with demand={slack} and zero cost."
+            )
+        elif total_demand > total_supply:
+            slack = total_demand - total_supply
+            supply = list(supply) + [slack]
+            costs = costs + [[0] * num_destinations]
+            num_sources += 1
+            dummy = {"kind": "source", "index": num_sources - 1, "amount": slack}
+            notes.append(
+                f"Demand ({total_demand}) > Supply ({total_supply}): "
+                f"added dummy source with supply={slack} and zero cost."
+            )
+
+        return {
+            "supply": supply,
+            "demand": demand,
+            "costs": costs,
+            "notes": notes,
+            "original_supply": original_supply,
+            "original_demand": original_demand,
+            "uniform_costs": uniform_costs,
+            "dummy": dummy,
+        }
 
     # --- tiny helpers used by the transportation builder -----------------
 
@@ -1542,9 +1650,12 @@ class ModelGenerator:
 
         return prob
 
-    def _generate_knapsack_model(self, problem_data: Dict[str, Any]) -> pulp.LpProblem:
-        """Generate a 0-1 knapsack problem model."""
-
+    def prepare_knapsack_data(self, problem_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Capacity, weights, values, item names and the mandatory / forbidden
+        items exactly as the knapsack builder uses them.  Raises
+        ``InfeasibleModelError`` when the mandatory items cannot fit.
+        """
         extracted = self._extract_knapsack_data(problem_data)
         capacity = extracted["capacity"]
         weights = extracted["weights"]
@@ -1565,6 +1676,29 @@ class ModelGenerator:
             raise self._diagnose_capacity(
                 required, capacity, mandatory, weights, item_names, reserved
             )
+        return {
+            "capacity": capacity,
+            "weights": weights,
+            "values": values,
+            "item_names": item_names,
+            "mandatory": mandatory,
+            "forbidden": forbidden,
+            "reserved_capacity": reserved,
+        }
+
+    def _generate_knapsack_model(self, problem_data: Dict[str, Any]) -> pulp.LpProblem:
+        """Generate a 0-1 knapsack problem model."""
+
+        prepared = self.prepare_knapsack_data(problem_data)
+        capacity = prepared["capacity"]
+        weights = prepared["weights"]
+        values = prepared["values"]
+        item_names = prepared["item_names"]
+        mandatory = prepared["mandatory"]
+        forbidden = prepared["forbidden"]
+        reserved = prepared["reserved_capacity"]
+
+        n = len(weights)
 
         sense = (
             pulp.LpMaximize

@@ -32,6 +32,13 @@ RULE_TITLES: Dict[str, str] = OrderedDict(
         ("slack", "slack"),
         ("surplus", "surplus"),
         ("integer_note", "integer column"),
+        # steps the app's model builder applies to the data (general form)
+        ("builder_balance", "balance supply and demand"),
+        ("builder_uniform_cost", "no costs given"),
+        ("builder_reserved", "reserved capacity"),
+        ("builder_skipped_row", "row skipped by the builder"),
+        ("builder_padding", "objective coefficients adjusted"),
+        ("builder_duplicate", "duplicate row name"),
     ]
 )
 
