@@ -21,6 +21,7 @@ from src.algebraic.latex import (
 from src.algebraic.matrix_form import MatrixForm
 from src.algebraic.reports import block_density
 from src.algebraic.steps import Step, group_steps
+from src.ui.general_form_view import render_general_form
 
 _CACHE_KEY = "algebraic_form_cache"
 _UB_LABELS = {"rows": "As rows", "bounds": "As bounds"}
@@ -247,8 +248,8 @@ def render_algebraic_tab() -> None:
     st.header("🔢 Algebraic form")
     st.caption(
         "The built model as matrices: as stated, in canonical form (Ax ≤ b) and in "
-        "standard form (Ax = b, x ≥ 0, b ≥ 0), with every conversion step. "
-        "Exact arithmetic, no AI."
+        "standard form (Ax = b, x ≥ 0, b ≥ 0), with every conversion step, and as a "
+        "general form with sets and sums. Exact arithmetic, no AI."
     )
 
     model = st.session_state.get("model")
@@ -309,11 +310,12 @@ def render_algebraic_tab() -> None:
         st.caption(f"Model note: {note}")
 
     can, std = data["canonical"], data["standard"]
-    t_stated, t_can, t_std, t_steps, t_rep, t_check, t_exp = st.tabs(
+    t_stated, t_can, t_std, t_gen, t_steps, t_rep, t_check, t_exp = st.tabs(
         [
             "As stated",
             "Canonical (Ax ≤ b)",
             "Standard (Ax = b)",
+            "General form",
             "Step log",
             "Reports",
             "Check",
@@ -337,6 +339,8 @@ def render_algebraic_tab() -> None:
             "variable ≥ 0. Slack and surplus columns sit to the right of the bar.",
         )
         _show_mapping(std)
+    with t_gen:
+        render_general_form(st.session_state[_CACHE_KEY], stated)
     with t_steps:
         st.subheader("Stated → standard")
         _show_steps(std.steps, "Already in standard form; no steps needed.")

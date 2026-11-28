@@ -1511,7 +1511,8 @@ with tab6:
     After a model is built (or an MPS file is loaded), the **Algebraic form** tab shows
     it as matrices: as stated, in canonical form (Ax ≤ b) and in standard form
     (Ax = b, x ≥ 0), with every conversion step, the rank of A, redundant rows and the
-    integer columns. Export to JSON, NumPy or LaTeX.
+    integer columns. Export to JSON, NumPy or LaTeX. Its **General form** view writes the
+    model with sets, parameters and sums, and checks that it rebuilds the same matrix.
 
     ### 💡 Example Problems
 
