@@ -641,6 +641,19 @@ class ModelGenerator:
         explicit_rhs = self._get_first(constraint, self._RHS_KEYS)
         raw_sense = str(self._get_first(constraint, self._SENSE_KEYS, "<=") or "<=")
 
+        # A row given as a coefficient list, one entry per variable in order
+        # (built from 'constraint_coefficients' by structured_model_data).
+        row = constraint.get("coefficients")
+        if not expr_str and isinstance(row, list):
+            if var_names and len(row) != len(var_names):
+                raise ValueError(
+                    f"{len(row)} coefficients for {len(var_names)} variables"
+                )
+            terms = [(float(a), v) for a, v in zip(row, var_names) if float(a) != 0.0]
+            rhs = float(explicit_rhs) if explicit_rhs is not None else 0.0
+            sense = self._SENSE_TOKENS[self._resolve_sense(raw_sense)]
+            return name, terms, sense, rhs
+
         if not expr_str:
             raise ValueError("Empty expression")
 
